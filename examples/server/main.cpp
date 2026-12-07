@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -9,6 +10,7 @@
 
 #include "async_jobs.h"
 #include "common/common.h"
+#include "common/media_io.h"
 #include "common/resource_owners.hpp"
 #include "routes.h"
 #include "runtime.h"
@@ -68,6 +70,40 @@ void sd_log_cb(enum sd_log_level_t level, const char* log, void* data) {
     log_print(level, log, svr_params->log_level, svr_params->color);
 }
 
+static void preview_cb(int step, int frame_count, sd_image_t* frames, bool is_noisy, void* data) {
+    (void)step;
+    (void)is_noisy;
+    const SDSvrParams* svr_params = (const SDSvrParams*)data;
+    if (frame_count < 1 || frames == nullptr || frames[0].data == nullptr) {
+        return;
+    }
+    const sd_image_t& image = frames[frame_count - 1];
+    std::vector<uint8_t> bytes = encode_image_to_vector(encoded_image_format_from_path(svr_params->preview_path),
+                                                        image.data,
+                                                        image.width,
+                                                        image.height,
+                                                        image.channel,
+                                                        "",
+                                                        svr_params->preview_quality);
+    if (bytes.empty()) {
+        return;
+    }
+    // Readers poll this path while generation runs; rename so they never see a partial file.
+    const std::string tmp_path = svr_params->preview_path + ".tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size())) {
+            LOG_WARN("failed to write preview to '%s'", tmp_path.c_str());
+            return;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, svr_params->preview_path, ec);
+    if (ec) {
+        LOG_WARN("failed to publish preview '%s': %s", svr_params->preview_path.c_str(), ec.message().c_str());
+    }
+}
+
 int main(int argc, const char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--version") {
         std::cout << version_string() << "\n";
@@ -92,6 +128,11 @@ int main(int argc, const char** argv) {
     if (sd_ctx == nullptr) {
         LOG_ERROR("new_sd_ctx_t failed");
         return 1;
+    }
+
+    const preview_t preview_mode = str_to_preview(svr_params.preview_method.c_str());
+    if (preview_mode != PREVIEW_NONE) {
+        sd_set_preview_callback(preview_cb, preview_mode, svr_params.preview_interval, true, false, (void*)&svr_params);
     }
 
     std::mutex sd_ctx_mutex;

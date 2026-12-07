@@ -186,10 +186,18 @@ namespace Qwen {
             auto q = project("to_q");
             auto k = project("to_k");
             auto v = project("to_v");
-            q      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"])->forward(ctx, q);
-            k      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"])->forward(ctx, k);
-            q      = Rope::apply_rope(ctx->ggml_ctx, q, pe);
-            k      = Rope::apply_rope(ctx->ggml_ctx, k, pe);
+            auto norm_rope = [&](const char* norm_name, ggml_tensor* t) {
+                auto norm = std::dynamic_pointer_cast<RMSNorm>(blocks[norm_name]);
+                if (ctx->backend != nullptr && ggml_is_contiguous(t) && ggml_is_contiguous(pe)) {
+                    auto fused = ggml_sd_rms_rope(ctx->ggml_ctx, t, norm->affine_weight(ctx), pe, norm->epsilon());
+                    if (ggml_backend_supports_op(ctx->backend, fused)) {
+                        return fused;
+                    }
+                }
+                return Rope::apply_rope(ctx->ggml_ctx, norm->forward(ctx, t), pe);
+            };
+            q = norm_rope("norm_q", q);
+            k = norm_rope("norm_k", k);
             if (cache.mode == QwenImage21PrefixCache::Mode::STORE) {
                 // Preserve query-first attention evaluation while writing each layer's
                 // prefix before its full-sequence K/V can accumulate across layers.
@@ -279,14 +287,37 @@ namespace Qwen {
             return ggml_concat(ctx, prefix, target, 1);
         }
 
+        // Fused kernels replace the per-row slice/scale/concat chains on backends that have them.
+        static bool fused_supported(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* params, int64_t prefix_length) {
+            if (ctx->backend == nullptr || !ggml_is_contiguous(x) || x->type != GGML_TYPE_F32 ||
+                params->nb[0] != sizeof(float) || (prefix_length > 0 && params->ne[1] < 2)) {
+                return false;
+            }
+            return ggml_backend_supports_op(ctx->backend, ggml_sd_ln_modulate(ctx->ggml_ctx, x, params, 1e-6f, prefix_length));
+        }
+
+        ggml_tensor* norm_modulate(GGMLRunnerContext* ctx, const char* norm, ggml_tensor* x, ggml_tensor* params, int64_t prefix_length, bool fused) {
+            if (fused) {
+                return ggml_sd_ln_modulate(ctx->ggml_ctx, x, params, 1e-6f, prefix_length);
+            }
+            auto h = std::dynamic_pointer_cast<LayerNorm>(blocks[norm])->forward(ctx, x);
+            return modulate(ctx->ggml_ctx, h, params, prefix_length);
+        }
+
+        static ggml_tensor* gated_residual(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* h, ggml_tensor* params, int64_t prefix_length, bool fused) {
+            if (fused && ggml_is_contiguous(h) && ggml_are_same_shape(x, h)) {
+                return ggml_sd_gated_residual(ctx->ggml_ctx, x, h, params, prefix_length);
+            }
+            return ggml_add(ctx->ggml_ctx, x, modulate(ctx->ggml_ctx, h, params, prefix_length, true));
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, const std::vector<ggml_tensor*>& modulation, ggml_tensor* pe, const QwenImage21Layout& layout, const std::vector<ggml_tensor*>& masks, const QwenImage21PrefixCache& cache) {
             const int64_t prefix_length = cache.mode == QwenImage21PrefixCache::Mode::REUSE ? 0 : layout.prefix_length;
-            auto h                      = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm1"])->forward(ctx, x);
-            h                           = modulate(ctx->ggml_ctx, h, modulation[0], prefix_length);
+            const bool fuse_mod         = fused_supported(ctx, x, modulation[0], prefix_length);
+            auto h                      = norm_modulate(ctx, "img_norm1", x, modulation[0], prefix_length, fuse_mod);
             h                           = std::dynamic_pointer_cast<QwenImage21Attention>(blocks["attn"])->forward(ctx, h, pe, layout.segments, masks, cache);
-            x                           = ggml_add(ctx->ggml_ctx, x, modulate(ctx->ggml_ctx, h, modulation[1], prefix_length, true));
-            h                           = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm2"])->forward(ctx, x);
-            h                           = modulate(ctx->ggml_ctx, h, modulation[2], prefix_length);
+            x                           = gated_residual(ctx, x, h, modulation[1], prefix_length, fuse_mod);
+            h                           = norm_modulate(ctx, "img_norm2", x, modulation[2], prefix_length, fuse_mod);
             ggml_tensor* gate;
             auto fused = blocks.find("img_mlp.gate_up");
             if (fused != blocks.end()) {
@@ -300,7 +331,7 @@ namespace Qwen {
             }
             h = ggml_mul(ctx->ggml_ctx, h, ggml_silu(ctx->ggml_ctx, gate));
             h = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.out"])->forward(ctx, h);
-            return ggml_add(ctx->ggml_ctx, x, modulate(ctx->ggml_ctx, h, modulation[3], prefix_length, true));
+            return gated_residual(ctx, x, h, modulation[3], prefix_length, fuse_mod);
         }
     };
 

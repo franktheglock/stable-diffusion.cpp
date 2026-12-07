@@ -538,6 +538,23 @@ public:
         scale = scale_value;
     }
 
+    float get_scale() const {
+        return scale;
+    }
+
+    ggml_tensor* get_weight() {
+        auto it = params.find("weight");
+        return it != params.end() ? it->second : nullptr;
+    }
+
+    ggml_tensor* get_bias() {
+        if (!bias) {
+            return nullptr;
+        }
+        auto it = params.find("bias");
+        return it != params.end() ? it->second : nullptr;
+    }
+
     std::string get_desc() override {
         return "Conv2d";
     }
@@ -623,6 +640,23 @@ public:
 
     void set_scale(float scale_value) {
         scale = scale_value;
+    }
+
+    float get_scale() const {
+        return scale;
+    }
+
+    ggml_tensor* get_weight() {
+        auto it = params.find("weight");
+        return it != params.end() ? it->second : nullptr;
+    }
+
+    ggml_tensor* get_bias() {
+        if (!bias) {
+            return nullptr;
+        }
+        auto it = params.find("bias");
+        return it != params.end() ? it->second : nullptr;
     }
 
     std::string get_desc() override {
@@ -939,6 +973,22 @@ public:
         x = ggml_rms_norm(ctx->ggml_ctx, x, eps);
         x = ggml_mul_inplace(ctx->ggml_ctx, x, w);
         return x;
+    }
+
+    // For fused kernels that apply the norm themselves; nullptr without an affine weight.
+    ggml_tensor* affine_weight(GGMLRunnerContext* ctx) {
+        if (!elementwise_affine) {
+            return nullptr;
+        }
+        ggml_tensor* w = params["weight"];
+        if (ctx->weight_adapter) {
+            w = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, w, prefix + "weight");
+        }
+        return w;
+    }
+
+    float epsilon() const {
+        return eps;
     }
 };
 

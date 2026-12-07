@@ -25,6 +25,10 @@ struct SDSvrParams {
     bool normal_exit = false;
     sd_log_level_t log_level = SD_LOG_INFO;
     bool color       = false;
+    std::string preview_method = "none";
+    int preview_interval       = 1;
+    std::string preview_path;
+    int preview_quality = 85;
 
     ArgOptions get_options();
     bool validate();

@@ -65,6 +65,12 @@ namespace WAN {
             scale = scale_value;
         }
 
+        // Image VAE exports have one-frame-deep kernels: nothing reads the causal frame
+        // cache, so the conv input may be produced in any layout/type the conv accepts.
+        bool single_frame_kernel() const {
+            return std::get<0>(kernel_size) == 1;
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* cache_x = nullptr) {
             // x: [N*IC, ID, IH, IW]
             // result: x: [N*OC, ID, IH, IW]
@@ -86,6 +92,19 @@ namespace WAN {
                 lp2 -= (int)cache_x->ne[2];
             }
 
+            if (w->ne[2] == 1 && x->ne[2] == 1 && x->ne[3] == in_channels && lp2 == 0 && lp0 == rp0 && lp1 == rp1 &&
+                ctx->conv2d_direct_enabled && !ctx->circular_x_enabled && !ctx->circular_y_enabled &&
+                ggml_is_contiguous(x)) {
+                // The direct conv zero-pads while gathering, so skip the padded copy. It also
+                // accumulates in F32, so the overflow-avoiding input scale is not needed.
+                ggml_tensor* x2 = ggml_reshape_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], in_channels, 1);
+                ggml_tensor* w2 = ggml_reshape_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], in_channels, out_channels);
+                x2              = ggml_ext_conv_2d(ctx->ggml_ctx, x2, w2, b,
+                                                   std::get<2>(stride), std::get<1>(stride), lp0, lp1,
+                                                   std::get<2>(dilation), std::get<1>(dilation),
+                                                   true, false, false, 1.f);
+                return ggml_reshape_4d(ctx->ggml_ctx, x2, x2->ne[0], x2->ne[1], 1, out_channels);
+            }
             x = ggml_ext_pad_ext(ctx->ggml_ctx, ctx->backend, x, lp0, rp0, lp1, rp1, lp2, rp2, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
             if (w->ne[2] == 1 && x->ne[2] == 1 && x->ne[3] == in_channels) {
                 // One frame through a one-frame-deep kernel is a 2D conv; backends without
@@ -140,7 +159,28 @@ namespace WAN {
 
             return h;
         }
+
+        // Normalizes over channels in place of the permute/cont round trip when the backend
+        // has the fused kernel. F16 output is only consumed by the direct conv path.
+        ggml_tensor* forward_act(GGMLRunnerContext* ctx, ggml_tensor* x, bool silu, bool f16_out) {
+            if (ctx->backend != nullptr && ggml_is_contiguous(x)) {
+                ggml_tensor* w = params["gamma"];
+                w              = ggml_reshape_1d(ctx->ggml_ctx, w, ggml_nelements(w));
+                auto h         = ggml_sd_chan_rms_norm(ctx->ggml_ctx, x, w, 1e-12f, silu,
+                                                       f16_out ? GGML_TYPE_F16 : GGML_TYPE_F32);
+                if (ggml_backend_supports_op(ctx->backend, h)) {
+                    return h;
+                }
+            }
+            auto h = forward(ctx, x);
+            return silu ? ggml_silu(ctx->ggml_ctx, h) : h;
+        }
     };
+
+    // F16 activations are only read by the direct conv's zero-padding path.
+    static bool f16_conv_input(GGMLRunnerContext* ctx) {
+        return ctx->conv2d_direct_enabled && !ctx->circular_x_enabled && !ctx->circular_y_enabled;
+    }
 
     class Conv2dBut3d : public Conv2d {
     public:
@@ -252,18 +292,40 @@ namespace WAN {
             if (mode != "none") {
                 auto resample_1 = std::dynamic_pointer_cast<Conv2d>(blocks["resample.1"]);
 
-                x = ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));  // (t, c, h, w)
-                if (mode == "upsample2d") {
-                    x = ggml_upscale(ctx->ggml_ctx, x, 2, GGML_SCALE_MODE_NEAREST);
-                } else if (mode == "upsample3d") {
-                    x = ggml_upscale(ctx->ggml_ctx, x, 2, GGML_SCALE_MODE_NEAREST);
-                } else if (mode == "downsample2d") {
-                    x = ggml_ext_pad(ctx->ggml_ctx, x, 1, 1, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
-                } else if (mode == "downsample3d") {
-                    x = ggml_ext_pad(ctx->ggml_ctx, x, 1, 1, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
+                x = (t == 1 && ggml_is_contiguous(x))
+                        ? ggml_reshape_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], x->ne[3], 1)
+                        : ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));  // (t, c, h, w)
+                bool used_fused_up2x = false;
+                if ((mode == "upsample2d" || mode == "upsample3d") &&
+                    ctx->backend != nullptr && ctx->conv2d_direct_enabled &&
+                    !ctx->circular_x_enabled && !ctx->circular_y_enabled && !ctx->weight_adapter &&
+                    ggml_is_contiguous(x)) {
+                    ggml_tensor* rw = resample_1->get_weight();
+                    ggml_tensor* rb = resample_1->get_bias();
+                    if (rw != nullptr && rw->type == GGML_TYPE_F16 && rw->ne[0] == 3 && rw->ne[1] == 3 &&
+                        x->ne[2] == rw->ne[2]) {
+                        ggml_tensor* up = ggml_sd_conv2d_up2x(ctx->ggml_ctx, rw, x, rb, resample_1->get_scale());
+                        if (ggml_backend_supports_op(ctx->backend, up)) {
+                            x               = up;
+                            used_fused_up2x = true;
+                        }
+                    }
                 }
-                x = resample_1->forward(ctx, x);
-                x = ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));  // (c, t, h, w)
+                if (!used_fused_up2x) {
+                    if (mode == "upsample2d") {
+                        x = ggml_upscale(ctx->ggml_ctx, x, 2, GGML_SCALE_MODE_NEAREST);
+                    } else if (mode == "upsample3d") {
+                        x = ggml_upscale(ctx->ggml_ctx, x, 2, GGML_SCALE_MODE_NEAREST);
+                    } else if (mode == "downsample2d") {
+                        x = ggml_ext_pad(ctx->ggml_ctx, x, 1, 1, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
+                    } else if (mode == "downsample3d") {
+                        x = ggml_ext_pad(ctx->ggml_ctx, x, 1, 1, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
+                    }
+                    x = resample_1->forward(ctx, x);
+                }
+                x = (t == 1 && ggml_is_contiguous(x))
+                        ? ggml_reshape_4d(ctx->ggml_ctx, x, x->ne[0], x->ne[1], 1, x->ne[2])
+                        : ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));  // (c, t, h, w)
             }
 
             if (mode == "downsample3d") {
@@ -354,12 +416,37 @@ namespace WAN {
             GGML_ASSERT(out_channels * factor % in_channels == 0);
             repeats = out_channels * factor / in_channels;
         }
+        ggml_tensor* forward_add(GGMLRunnerContext* ctx,
+                                 ggml_tensor* x,
+                                 ggml_tensor* add_src,
+                                 bool first_chunk = false,
+                                 int64_t B        = 1) {
+            // x: [B*IC, T, H, W]
+            GGML_ASSERT(B == 1);
+            if (ctx->backend != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+                (add_src == nullptr || (add_src->type == GGML_TYPE_F32 && ggml_is_contiguous(add_src)))) {
+                ggml_tensor* out = ggml_sd_dup_up_3d(ctx->ggml_ctx, x, add_src, out_channels,
+                                                     (int32_t)factor_t, (int32_t)factor_s, first_chunk);
+                if (ggml_backend_supports_op(ctx->backend, out)) {
+                    return out;
+                }
+            }
+            ggml_tensor* shortcut = forward_fallback(ctx, x, first_chunk, B);
+            return add_src != nullptr ? ggml_add(ctx->ggml_ctx, add_src, shortcut) : shortcut;
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              bool first_chunk = false,
                              int64_t B        = 1) {
-            // x: [B*IC, T, H, W]
-            // return: [B*OC, T/factor_t, H/factor_s, W/factor_s]
+            return forward_add(ctx, x, nullptr, first_chunk, B);
+        }
+
+    protected:
+        ggml_tensor* forward_fallback(GGMLRunnerContext* ctx,
+                                      ggml_tensor* x,
+                                      bool first_chunk,
+                                      int64_t B) {
             GGML_ASSERT(B == 1);
             int64_t C = x->ne[3];
             int64_t T = x->ne[2];
@@ -442,10 +529,20 @@ namespace WAN {
                 }
             }
 
+            // A single frame through the causal conv only reads the normalized activations,
+            // so they can stay F16 when the conv takes them directly.
+            const bool fuse = !is_2D && x->ne[2] == 1 &&
+                              std::dynamic_pointer_cast<CausalConv3d>(blocks["residual.2"])->single_frame_kernel() &&
+                              std::dynamic_pointer_cast<CausalConv3d>(blocks["residual.6"])->single_frame_kernel();
             for (int i = 0; i < 7; i++) {
                 if (i == 0 || i == 3) {  // RMS_norm
                     auto layer = std::dynamic_pointer_cast<RMS_norm>(blocks["residual." + std::to_string(i)]);
-                    x          = layer->forward(ctx, x);
+                    if (fuse) {
+                        x = layer->forward_act(ctx, x, true, f16_conv_input(ctx));
+                        i++;  // nn.SiLU() is fused
+                    } else {
+                        x = layer->forward(ctx, x);
+                    }
                 } else if (i == 2 || i == 6) {  // CausalConv3d
                     auto layer = std::dynamic_pointer_cast<CausalConv3d>(blocks["residual." + std::to_string(i)]);
 
@@ -595,9 +692,7 @@ namespace WAN {
                 x                      = block->forward(ctx, x, b, feat_cache, feat_idx, chunk_idx);
 
                 auto avg_shortcut = std::dynamic_pointer_cast<DupUp3D>(blocks["avg_shortcut"]);
-                auto shortcut     = avg_shortcut->forward(ctx, x_copy, chunk_idx == 0, b);
-
-                x = ggml_add(ctx->ggml_ctx, x, shortcut);
+                x                 = avg_shortcut->forward_add(ctx, x_copy, x, chunk_idx == 0, b);
             }
 
             return x;
@@ -821,8 +916,12 @@ namespace WAN {
             // sd::ggml_graph_cut::mark_graph_cut(x, "wan_vae.encoder.mid", "x");
 
             // head
-            x = head_0->forward(ctx, x);
-            x = ggml_silu(ctx->ggml_ctx, x);
+            if (!is_2D && x->ne[2] == 1 && head_2->single_frame_kernel()) {
+                x = head_0->forward_act(ctx, x, true, f16_conv_input(ctx));
+            } else {
+                x = head_0->forward(ctx, x);
+                x = ggml_silu(ctx->ggml_ctx, x);
+            }
             if (is_2D) {
                 auto head_2 = std::dynamic_pointer_cast<Conv2dBut3d>(blocks["head.2"]);
                 x           = head_2->forward(ctx, x);
@@ -1013,8 +1112,12 @@ namespace WAN {
             }
 
             // head
-            x = head_0->forward(ctx, x);
-            x = ggml_silu(ctx->ggml_ctx, x);
+            if (!is_2D && x->ne[2] == 1 && head_2->single_frame_kernel()) {
+                x = head_0->forward_act(ctx, x, true, f16_conv_input(ctx));
+            } else {
+                x = head_0->forward(ctx, x);
+                x = ggml_silu(ctx->ggml_ctx, x);
+            }
             if (is_2D) {
                 auto head_2 = std::dynamic_pointer_cast<Conv2dBut3d>(blocks["head.2"]);
                 x           = head_2->forward(ctx, x);

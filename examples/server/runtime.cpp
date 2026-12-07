@@ -11,6 +11,7 @@
 
 #include "common/common.h"
 #include "common/log.h"
+#include "common/media_io.h"
 
 namespace fs = std::filesystem;
 
@@ -192,10 +193,14 @@ ArgOptions SDSvrParams::get_options() {
     options.string_options = {
         {"-l", "--listen-ip", "server listen ip (default: 127.0.0.1)", 0, &listen_ip},
         {"", "--serve-html-path", "path to HTML file to serve at root (optional)", 0, &serve_html_path},
+        {"", "--preview", "preview method for in-progress images: none, proj, tae or vae (default: none)", 0, &preview_method},
+        {"", "--preview-path", "file the latest preview frame is written to (atomically replaced; .jpg, .png or .webp). Required with --preview", 0, &preview_path},
     };
 
     options.int_options = {
         {"", "--listen-port", "server listen port (default: 1234)", &listen_port},
+        {"", "--preview-interval", "write a preview every N denoiser steps (default: 1)", &preview_interval},
+        {"", "--preview-quality", "JPEG/WebP quality for preview frames (default: 85)", &preview_quality},
     };
 
     options.bool_options = {
@@ -230,6 +235,22 @@ bool SDSvrParams::validate() {
         LOG_ERROR("error: serve_html_path file does not exist: %s", serve_html_path.c_str());
         return false;
     }
+
+    if (str_to_preview(preview_method.c_str()) == PREVIEW_COUNT) {
+        LOG_ERROR("error: invalid preview method %s", preview_method.c_str());
+        return false;
+    }
+
+    if (preview_method != "none") {
+        if (preview_path.empty()) {
+            LOG_ERROR("error: --preview requires --preview-path");
+            return false;
+        }
+        if (encoded_image_format_from_path(preview_path) == EncodedImageFormat::UNKNOWN) {
+            LOG_ERROR("error: --preview-path must end in .jpg, .png or .webp: %s", preview_path.c_str());
+            return false;
+        }
+    }
     return true;
 }
 
@@ -247,6 +268,9 @@ std::string SDSvrParams::to_string() const {
         << "  listen_ip: " << listen_ip << ",\n"
         << "  listen_port: \"" << listen_port << "\",\n"
         << "  serve_html_path: \"" << serve_html_path << "\",\n"
+        << "  preview_method: " << preview_method << ",\n"
+        << "  preview_interval: " << preview_interval << ",\n"
+        << "  preview_path: \"" << preview_path << "\",\n"
         << "}";
     return oss.str();
 }
